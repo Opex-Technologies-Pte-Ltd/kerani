@@ -34,6 +34,16 @@ pub fn mul(a: &Matrix, b: &Matrix) -> Matrix {
     ]
 }
 
+/// Point `(x, y)` through `m`.
+fn tf(m: &Matrix, x: f32, y: f32) -> (f32, f32) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+fn curve(m: &Matrix, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> Seg {
+    let (a, b, c) = (tf(m, a.0, a.1), tf(m, b.0, b.1), tf(m, c.0, c.1));
+    Seg::Curve(a.0, a.1, b.0, b.1, c.0, c.1)
+}
+
 /// Reject matrices that went non-finite or absurdly large (hostile operands).
 pub fn is_sane(m: &Matrix) -> bool {
     m.iter().all(|v| v.is_finite() && v.abs() < 1.0e9)
@@ -69,6 +79,28 @@ pub struct TextRun {
     pub y: f32,
     pub size: f32,
     pub scale: Scale,
+    /// Text render mode 3 or 7 (`Tr`): positioned but not painted, as in the
+    /// text layer over a scanned page.
+    pub invisible: bool,
+    /// Fill colour (approximate sRGB), as for paths.
+    pub fill_rgb: [u8; 3],
+    /// What a renderer needs to place each glyph: the text matrix times the
+    /// CTM, and the text state (`Tf` size, `Tz`/100, `Tc`, `Tw`, `Ts`, `Tr`).
+    pub paint: GlyphState,
+}
+
+/// Text state for drawing glyphs (see [`TextRun::paint`]): glyph `i` lands at
+/// `FontMatrix × [tfs·th, 0, 0, tfs, tx_i, rise] × matrix`, where `tx_i` sums
+/// `(w·tfs + tc + tw·[space]) · th` over the glyphs before it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GlyphState {
+    pub matrix: Matrix,
+    pub tfs: f32,
+    pub th: f32,
+    pub tc: f32,
+    pub tw: f32,
+    pub rise: f32,
+    pub render_mode: u8,
 }
 
 /// How far a shown string advances the text position, before spacing: glyph
@@ -80,6 +112,40 @@ pub struct Advance {
     pub glyphs: u32,
     pub spaces: u32,
 }
+
+/// One path segment in the invoking space (see [`interpret`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Seg {
+    Move(f32, f32),
+    Line(f32, f32),
+    /// Cubic Bézier: two control points, then the end point.
+    Curve(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+/// A painted path (`S s f F f* B B* b b*`): its segments in the invoking space
+/// and how it was painted. Colours are approximate sRGB (CMYK and gray
+/// converted naively; patterns and other colour spaces read as their operand
+/// count). Clipping is not applied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaintedPath {
+    pub segs: Vec<Seg>,
+    pub stroke: bool,
+    pub fill: bool,
+    pub even_odd: bool,
+    /// Stroke width in the invoking space (`w` scaled by the CTM).
+    pub line_width: f32,
+    pub stroke_rgb: [u8; 3],
+    pub fill_rgb: [u8; 3],
+    /// Dash pattern (on, off, …) in the invoking space, scaled like the
+    /// width; empty for a solid line.
+    pub dash: Vec<f32>,
+    /// The fill colour is a pattern (`/Pattern` colour space, `scn /name`).
+    pub fill_pattern: bool,
+}
+
+/// Max segments kept in one path; longer paths are truncated (hostile streams).
+const MAX_PATH_SEGS: usize = 1 << 16;
 
 /// Receiver for interpreter events.
 pub trait Sink {
@@ -101,6 +167,19 @@ pub trait Sink {
     fn ext_gstate_transparent(&mut self, _name: &str) -> Option<bool> {
         None
     }
+    /// Whether [`Sink::path`] wants painted paths. `false` (the default) skips
+    /// building them, so text extraction pays nothing for vector graphics.
+    fn wants_paths(&self) -> bool {
+        false
+    }
+    /// `gs /name`: the line width (`/LW`) and the dash array (`/D`), each
+    /// `None` when the ExtGState leaves it unchanged. Only asked when
+    /// [`Sink::wants_paths`].
+    fn ext_gstate_line(&mut self, _name: &str) -> (Option<f32>, Option<Vec<f32>>) {
+        (None, None)
+    }
+    /// A path was painted (only called when [`Sink::wants_paths`]).
+    fn path(&mut self, _path: PaintedPath) {}
 }
 
 /// Max operands kept between operators; extra operands are dropped. Real `TJ`
@@ -436,6 +515,52 @@ struct GState {
     th: f32,
     leading: f32,
     rise: f32,
+    line_width: f32,
+    stroke_rgb: [u8; 3],
+    fill_rgb: [u8; 3],
+    /// Dash array in user space (`d`, or `/D` of an ExtGState); empty = solid.
+    dash: Vec<f32>,
+    /// Text render mode (`Tr`).
+    render_mode: u8,
+    /// The fill colour is a pattern.
+    fill_pattern: bool,
+}
+
+/// Colour operands to sRGB: 1 = gray, 3 = RGB, 4 = CMYK (naive), else black.
+fn to_rgb(v: &[f32]) -> [u8; 3] {
+    let b = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    match *v {
+        [g] => [b(g); 3],
+        [r, g, bl] => [b(r), b(g), b(bl)],
+        [c, m, y, k] => [
+            b((1.0 - c) * (1.0 - k)),
+            b((1.0 - m) * (1.0 - k)),
+            b((1.0 - y) * (1.0 - k)),
+        ],
+        _ => [0, 0, 0],
+    }
+}
+
+/// A dash array as kept: at most 16 entries, none negative or non-finite, and
+/// empty (solid) when no entry is positive.
+pub(crate) fn dash_pattern(mut v: Vec<f32>) -> Vec<f32> {
+    v.truncate(16);
+    if v.iter().any(|x| !x.is_finite() || *x < 0.0) || !v.iter().any(|x| *x > 0.0) {
+        v.clear();
+    }
+    v
+}
+
+/// All numeric operands, in order.
+fn all_nums(stack: &[Tok]) -> Vec<f32> {
+    stack
+        .iter()
+        .filter_map(|t| match t {
+            Tok::Number(v) => Some(*v),
+            _ => None,
+        })
+        .take(8)
+        .collect()
 }
 
 struct Interp<'s, S: Sink> {
@@ -472,6 +597,17 @@ impl<S: Sink> Interp<'_, S> {
             x: m[4] + self.gs.rise * m[2],
             y: m[5] + self.gs.rise * m[3],
             size: (size * m[2].hypot(m[3])).abs(),
+            invisible: matches!(self.gs.render_mode, 3 | 7),
+            fill_rgb: self.gs.fill_rgb,
+            paint: GlyphState {
+                matrix: m,
+                tfs: size,
+                th,
+                tc: self.gs.tc,
+                tw: self.gs.tw,
+                rise: self.gs.rise,
+                render_mode: self.gs.render_mode,
+            },
             scale: Scale {
                 em: (size * th * xs).abs(),
                 glyph: self.gs.tc * th * xs,
@@ -549,6 +685,12 @@ pub fn interpret<S: Sink>(content: &[u8], ctm: Matrix, sink: &mut S) {
             th: 1.0,
             leading: 0.0,
             rise: 0.0,
+            line_width: 1.0,
+            stroke_rgb: [0, 0, 0],
+            fill_rgb: [0, 0, 0],
+            dash: Vec::new(),
+            render_mode: 0,
+            fill_pattern: false,
         },
         tm: IDENTITY,
         tlm: IDENTITY,
@@ -557,6 +699,10 @@ pub fn interpret<S: Sink>(content: &[u8], ctm: Matrix, sink: &mut S) {
     // The current path, while it consists only of rectangles (page space).
     let mut rects: Vec<[f32; 4]> = Vec::new();
     let mut rects_only = true;
+    // The current path in the invoking space, when the sink wants paths.
+    let want_paths = it.sink.wants_paths();
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut cur = (0f32, 0f32);
     // Number of `q` pushes dropped by the depth clamp; their `Q`s are ignored.
     let mut skipped_q = 0usize;
     let mut stack: Vec<Tok> = Vec::new();
@@ -623,6 +769,11 @@ pub fn interpret<S: Sink>(content: &[u8], ctm: Matrix, sink: &mut S) {
                     it.gs.leading = v;
                 }
             }
+            b"Tr" => {
+                if let Some([v]) = last_nums::<1>(&stack) {
+                    it.gs.render_mode = v.clamp(0.0, 7.0) as u8;
+                }
+            }
             b"Ts" => {
                 if let Some([v]) = last_nums::<1>(&stack) {
                     it.gs.rise = v;
@@ -682,13 +833,36 @@ pub fn interpret<S: Sink>(content: &[u8], ctm: Matrix, sink: &mut S) {
             }
             b"gs" => {
                 if let Some(n) = last_name(&stack) {
-                    if let Some(t) = it.sink.ext_gstate_transparent(&name_string(n)) {
+                    let name = name_string(n);
+                    if let Some(t) = it.sink.ext_gstate_transparent(&name) {
                         it.gs.transparent = t;
+                    }
+                    if want_paths {
+                        let (lw, dash) = it.sink.ext_gstate_line(&name);
+                        if let Some(lw) = lw.filter(|v| v.is_finite()) {
+                            it.gs.line_width = lw.abs();
+                        }
+                        if let Some(d) = dash {
+                            it.gs.dash = dash_pattern(d);
+                        }
                     }
                 }
             }
             b"re" => {
                 if let Some([x, y, w, h]) = last_nums::<4>(&stack) {
+                    if want_paths && segs.len() + 5 <= MAX_PATH_SEGS {
+                        let m = it.gs.ctm;
+                        let p = |px: f32, py: f32| tf(&m, px, py);
+                        let (a, b, c, d) = (p(x, y), p(x + w, y), p(x + w, y + h), p(x, y + h));
+                        segs.extend([
+                            Seg::Move(a.0, a.1),
+                            Seg::Line(b.0, b.1),
+                            Seg::Line(c.0, c.1),
+                            Seg::Line(d.0, d.1),
+                            Seg::Close,
+                        ]);
+                        cur = (x, y);
+                    }
                     if rects_only && rects.len() < 1024 {
                         let m = it.gs.ctm;
                         let pts =
@@ -713,7 +887,50 @@ pub fn interpret<S: Sink>(content: &[u8], ctm: Matrix, sink: &mut S) {
                     }
                 }
             }
-            b"m" | b"l" | b"c" | b"v" | b"y" => rects_only = false,
+            b"m" | b"l" | b"c" | b"v" | b"y" | b"h" => {
+                if op != b"h" {
+                    rects_only = false;
+                }
+                if want_paths && segs.len() < MAX_PATH_SEGS {
+                    let m = it.gs.ctm;
+                    let seg = match op {
+                        b"m" => last_nums::<2>(&stack).map(|[x, y]| {
+                            cur = (x, y);
+                            let p = tf(&m, x, y);
+                            Seg::Move(p.0, p.1)
+                        }),
+                        b"l" => last_nums::<2>(&stack).map(|[x, y]| {
+                            cur = (x, y);
+                            let p = tf(&m, x, y);
+                            Seg::Line(p.0, p.1)
+                        }),
+                        b"c" => last_nums::<6>(&stack).map(|[x1, y1, x2, y2, x3, y3]| {
+                            cur = (x3, y3);
+                            curve(&m, (x1, y1), (x2, y2), (x3, y3))
+                        }),
+                        // `v`: the first control point is the current point.
+                        b"v" => last_nums::<4>(&stack).map(|[x2, y2, x3, y3]| {
+                            let c1 = cur;
+                            cur = (x3, y3);
+                            curve(&m, c1, (x2, y2), (x3, y3))
+                        }),
+                        // `y`: the second control point is the end point.
+                        b"y" => last_nums::<4>(&stack).map(|[x1, y1, x3, y3]| {
+                            cur = (x3, y3);
+                            curve(&m, (x1, y1), (x3, y3), (x3, y3))
+                        }),
+                        _ => Some(Seg::Close),
+                    };
+                    // A segment without a starting `m` begins at the current point.
+                    if let Some(seg) = seg {
+                        if segs.is_empty() && !matches!(seg, Seg::Move(..)) {
+                            let p = tf(&m, cur.0, cur.1);
+                            segs.push(Seg::Move(p.0, p.1));
+                        }
+                        segs.push(seg);
+                    }
+                }
+            }
             b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" | b"n" => {
                 let fills = !matches!(op, b"S" | b"s" | b"n");
                 if fills && rects_only && !rects.is_empty() && !it.gs.transparent {
@@ -721,6 +938,65 @@ pub fn interpret<S: Sink>(content: &[u8], ctm: Matrix, sink: &mut S) {
                 }
                 rects.clear();
                 rects_only = true;
+                if want_paths && op != b"n" && !segs.is_empty() {
+                    let mut path = std::mem::take(&mut segs);
+                    if matches!(op, b"s" | b"b" | b"b*") {
+                        path.push(Seg::Close);
+                    }
+                    let m = it.gs.ctm;
+                    // Width in the invoking space: scaled by the CTM's mean
+                    // linear factor. A zero width is the thinnest line.
+                    let scale = (m[0] * m[3] - m[1] * m[2]).abs().sqrt();
+                    let lw = it.gs.line_width * scale;
+                    it.sink.path(PaintedPath {
+                        segs: path,
+                        stroke: matches!(op, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*"),
+                        fill: fills,
+                        even_odd: matches!(op, b"f*" | b"B*" | b"b*"),
+                        line_width: if lw.is_finite() { lw } else { 0.0 },
+                        stroke_rgb: it.gs.stroke_rgb,
+                        fill_rgb: it.gs.fill_rgb,
+                        dash: it
+                            .gs
+                            .dash
+                            .iter()
+                            .map(|v| v * scale)
+                            .filter(|v| v.is_finite())
+                            .collect(),
+                        fill_pattern: it.gs.fill_pattern,
+                    });
+                }
+                segs.clear();
+            }
+            b"w" => {
+                if let Some([v]) = last_nums::<1>(&stack) {
+                    it.gs.line_width = v.abs();
+                }
+            }
+            b"d" => {
+                // `[dash…] phase d` (the phase is not kept).
+                let mut inside = false;
+                let mut dash = Vec::new();
+                for t in &stack {
+                    match t {
+                        Tok::ArrayStart => inside = true,
+                        Tok::ArrayEnd => inside = false,
+                        Tok::Number(v) if inside => dash.push(*v),
+                        _ => {}
+                    }
+                }
+                it.gs.dash = dash_pattern(dash);
+            }
+            b"G" | b"RG" | b"K" | b"SC" | b"SCN" => it.gs.stroke_rgb = to_rgb(&all_nums(&stack)),
+            b"g" | b"rg" | b"k" | b"sc" | b"scn" => {
+                it.gs.fill_rgb = to_rgb(&all_nums(&stack));
+                it.gs.fill_pattern = op == b"scn" && last_name(&stack).is_some();
+            }
+            // A new colour space starts at its initial colour (black for the usual ones).
+            b"CS" => it.gs.stroke_rgb = [0, 0, 0],
+            b"cs" => {
+                it.gs.fill_rgb = [0, 0, 0];
+                it.gs.fill_pattern = false;
             }
             _ => {}
         }

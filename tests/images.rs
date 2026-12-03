@@ -6,8 +6,8 @@
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use pdftotext::reader::images::{Codec, Omitted, MAX_IMAGES_PER_PAGE};
-use pdftotext::{Document, Error};
+use kerani::reader::images::{Codec, Omitted, MAX_IMAGES_PER_PAGE};
+use kerani::{Document, Error};
 
 #[derive(Default)]
 struct Pdf {
@@ -130,7 +130,7 @@ fn full_page_jpeg_is_returned_as_stored_with_placement() {
     assert_eq!((im.placed.x1, im.placed.y1), (612.0, 792.0));
     assert_eq!(budget, usize::MAX - jpg.len());
     assert_eq!(
-        pdftotext::reader::images::jpeg_components(im.data.as_ref().unwrap()),
+        kerani::reader::images::jpeg_components(im.data.as_ref().unwrap()),
         Some(3)
     );
 }

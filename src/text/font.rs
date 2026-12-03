@@ -123,6 +123,54 @@ pub struct ResolvedFont {
     codes: CodeMap,
     /// How a composite font's CIDs become text when ToUnicode does not say.
     cid_text: CidText,
+    /// [`BOLD`] / [`ITALIC`] bits, from the font's name and descriptor.
+    style: u8,
+}
+
+/// [`ResolvedFont::style`] bit: a bold (or heavier) face.
+pub const BOLD: u8 = 1;
+/// [`ResolvedFont::style`] bit: an italic or oblique face.
+pub const ITALIC: u8 = 2;
+
+/// Bold / italic from `/BaseFont` (subset prefix dropped) and the descriptor's
+/// `/FontWeight` and `/ItalicAngle`.
+fn font_style(doc: &LoDoc, dict: &Dictionary) -> u8 {
+    let descendant = dict
+        .get(b"DescendantFonts")
+        .ok()
+        .map(|o| deref(doc, o))
+        .and_then(|o| o.as_array().ok())
+        .and_then(|a| a.first())
+        .map(|o| deref(doc, o))
+        .and_then(|o| o.as_dict().ok());
+    let base = name(dict, b"BaseFont")
+        .or_else(|| descendant.and_then(|d| name(d, b"BaseFont")))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let base = base.split_once('+').map_or(base.as_str(), |(_, r)| r);
+    let desc = descendant
+        .unwrap_or(dict)
+        .get(b"FontDescriptor")
+        .ok()
+        .map(|o| deref(doc, o))
+        .and_then(|o| o.as_dict().ok());
+    let num = |k: &[u8]| {
+        desc.and_then(|d| d.get(k).ok())
+            .map(|o| deref(doc, o))
+            .and_then(|o| match o {
+                Object::Integer(i) => Some(*i as f32),
+                Object::Real(r) => Some(*r),
+                _ => None,
+            })
+    };
+    let bold = ["bold", "black", "heavy", "semibold", "demi"]
+        .iter()
+        .any(|w| base.contains(w))
+        || num(b"FontWeight").is_some_and(|w| w >= 600.0);
+    let italic = base.contains("italic")
+        || base.contains("oblique")
+        || num(b"ItalicAngle").is_some_and(|a| a.abs() > 1.0);
+    (if bold { BOLD } else { 0 }) | (if italic { ITALIC } else { 0 })
 }
 
 /// A composite font's `/Encoding`.
@@ -152,6 +200,11 @@ enum CidText {
 }
 
 impl ResolvedFont {
+    /// [`BOLD`] / [`ITALIC`] bits.
+    pub fn style(&self) -> u8 {
+        self.style
+    }
+
     /// Decode a show string to Unicode. Priority: ToUnicode → (composite:
     /// Unicode-keyed CMap) → 1-byte table → best-effort ASCII passthrough.
     pub fn decode(&self, bytes: &[u8]) -> String {
@@ -297,6 +350,30 @@ impl ResolvedFont {
         }
     }
 
+    /// Each glyph of a show string: the code (simple fonts) or CID (composite
+    /// fonts), its width in text space units per unit of font size, and
+    /// whether it is the single-byte space code (`Tw` applies).
+    pub fn glyphs(&self, bytes: &[u8]) -> Vec<(u32, f32, bool)> {
+        if self.composite {
+            return self
+                .split_codes(bytes)
+                .into_iter()
+                .map(|c| {
+                    let cid = self.cid(c).unwrap_or(0);
+                    (cid, self.widths.width(cid) / 1000.0, c == [0x20])
+                })
+                .collect();
+        }
+        bytes
+            .iter()
+            .map(|&b| (b as u32, self.widths.width(b as u32) / 1000.0, b == 0x20))
+            .collect()
+    }
+
+    pub fn is_composite(&self) -> bool {
+        self.composite
+    }
+
     /// Whether the font carries real width data (otherwise advances are estimates
     /// and the layout pass is more conservative about inserting spaces).
     pub fn widths_known(&self) -> bool {
@@ -356,6 +433,7 @@ impl ResolvedFont {
             composite: false,
             codes: CodeMap::Identity,
             cid_text: CidText::None,
+            style: 0,
         }
     }
 }
@@ -383,6 +461,14 @@ fn expand_ligatures(s: String) -> String {
 
 /// Resolve a font object (already fetched, typically the value of a /Font entry).
 pub fn resolve(doc: &LoDoc, font_obj: &Object) -> ResolvedFont {
+    let mut f = resolve_codes(doc, font_obj);
+    if let Ok(dict) = font_obj.as_dict() {
+        f.style = font_style(doc, dict);
+    }
+    f
+}
+
+fn resolve_codes(doc: &LoDoc, font_obj: &Object) -> ResolvedFont {
     let dict = match font_obj.as_dict() {
         Ok(d) => d,
         Err(_) => return ResolvedFont::unmapped(),
@@ -423,6 +509,7 @@ pub fn resolve(doc: &LoDoc, font_obj: &Object) -> ResolvedFont {
             composite: true,
             codes,
             cid_text,
+            style: 0,
         };
     }
 
@@ -455,6 +542,7 @@ pub fn resolve(doc: &LoDoc, font_obj: &Object) -> ResolvedFont {
         composite: false,
         codes: CodeMap::Identity,
         cid_text: CidText::None,
+        style: 0,
     }
 }
 

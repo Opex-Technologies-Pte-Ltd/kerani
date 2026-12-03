@@ -129,6 +129,37 @@ fn agl_lookup(name: &str) -> Option<char> {
         .copied()
 }
 
+/// A glyph name for `c`: the Adobe Glyph List name when it has one (the first
+/// listed), else `uniXXXX` / `uXXXXX`. For finding glyphs by name in fonts
+/// whose codes map through an encoding to Unicode.
+pub fn char_to_glyph(c: char) -> Option<String> {
+    static TABLE: OnceLock<HashMap<char, &'static str>> = OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        let mut m = HashMap::with_capacity(4400);
+        for line in include_str!("../data/glyphlist.txt").lines() {
+            if line.starts_with('#') {
+                continue;
+            }
+            let Some((glyph, hex)) = line.split_once(';') else {
+                continue;
+            };
+            let mut it = hex.split_whitespace();
+            let (Some(first), None) = (it.next(), it.next()) else {
+                continue;
+            };
+            if let Some(c) = u32::from_str_radix(first, 16).ok().and_then(char::from_u32) {
+                m.entry(c).or_insert(glyph);
+            }
+        }
+        m
+    });
+    Some(match t.get(&c) {
+        Some(n) => (*n).to_string(),
+        None if (c as u32) <= 0xFFFF => format!("uni{:04X}", c as u32),
+        None => format!("u{:05X}", c as u32),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

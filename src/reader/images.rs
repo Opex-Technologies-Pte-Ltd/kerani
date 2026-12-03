@@ -155,6 +155,9 @@ pub struct PageImage {
     /// Where the image lands on the page (bounding box of the transformed unit
     /// square). The largest placement wins when one image is painted twice.
     pub placed: Rect,
+    /// The transform from image space (the unit square, row 0 at the top,
+    /// i.e. at y = 1) to page space, for that placement.
+    pub matrix: [f64; 6],
     /// Fraction of the page box the image covers, 0..=1.
     pub coverage: f64,
     /// Stored (still encoded) payload size.
@@ -165,6 +168,11 @@ pub struct PageImage {
     pub data: Option<Vec<u8>>,
     /// What `data` is: `"jpeg"`, `"jpx"` or `"png"`.
     pub format: Option<&'static str>,
+    /// The soft mask (`/SMask`, opacity: white is opaque) as a gray image, in
+    /// the format `smask_format` names; only from [`Document::page_images_with`]
+    /// with `flate`.
+    pub smask: Option<Vec<u8>>,
+    pub smask_format: Option<&'static str>,
     pub omitted: Option<Omitted>,
 }
 
@@ -400,6 +408,140 @@ fn as_u32(doc: &LoDoc, d: &Dictionary, key: &[u8]) -> Option<u32> {
     }
 }
 
+/// Sample layout of a Flate / raw image as PNG can hold it: channels (1 gray,
+/// 3 RGB, 4 CMYK converted to RGB) and bit depth (8, or 1 for gray).
+fn sample_layout(doc: &LoDoc, d: &Dictionary) -> Option<(u8, u8)> {
+    let bpc = as_u32(doc, d, b"BitsPerComponent").unwrap_or(8);
+    let cs = resolve(doc, d.get(b"ColorSpace").ok()?)?;
+    let channels = match cs {
+        Object::Name(n) => match n.as_slice() {
+            b"DeviceGray" | b"CalGray" | b"G" => 1,
+            b"DeviceRGB" | b"CalRGB" | b"RGB" => 3,
+            b"DeviceCMYK" | b"CMYK" => 4,
+            _ => return None,
+        },
+        Object::Array(a) => match a.first().and_then(|o| resolve(doc, o)) {
+            Some(Object::Name(n)) if n == b"ICCBased" => {
+                let icc = a.get(1).and_then(|o| resolve(doc, o))?;
+                let dict = match icc {
+                    Object::Stream(st) => &st.dict,
+                    _ => return None,
+                };
+                match as_u32(doc, dict, b"N")? {
+                    1 => 1,
+                    3 => 3,
+                    4 => 4,
+                    _ => return None,
+                }
+            }
+            Some(Object::Name(n)) if n == b"CalGray" => 1,
+            Some(Object::Name(n)) if n == b"CalRGB" => 3,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match (channels, bpc) {
+        (1 | 3 | 4, 8) | (1, 1) => Some((channels, bpc as u8)),
+        _ => None,
+    }
+}
+
+/// A Flate-compressed (or uncompressed) image as PNG: 8-bit gray, RGB or CMYK
+/// (converted naively to RGB), or 1-bit gray, with no predictor or a PNG
+/// predictor. Anything else (indexed colours, 16 bits, LZW, a TIFF
+/// predictor) is `NotEncoded`. The soft mask is ignored.
+fn flate_payload(
+    doc: &LoDoc,
+    s: &Stream,
+    width: u32,
+    height: u32,
+    inverted: bool,
+    budget: usize,
+) -> std::result::Result<Vec<u8>, Omitted> {
+    let names = filter_names(&s.dict);
+    if names.len() > 1 || names.first().is_some_and(|n| !is_flate(n)) {
+        return Err(Omitted::NotEncoded);
+    }
+    let (channels, depth) = sample_layout(doc, &s.dict).ok_or(Omitted::NotEncoded)?;
+    let pixels = width as u64 * height as u64;
+    if width == 0 || height == 0 || pixels > super::png::MAX_PIXELS {
+        return Err(Omitted::TooLarge);
+    }
+    // Predictor: none, or PNG (>= 10) with matching colours / depth / columns.
+    let parms = s
+        .dict
+        .get(b"DecodeParms")
+        .ok()
+        .and_then(|o| resolve(doc, o))
+        .and_then(|o| match o {
+            Object::Array(a) => a.first().and_then(|o| resolve(doc, o)).and_then(dict_of),
+            o => dict_of(o),
+        });
+    let predictor = parms
+        .and_then(|p| as_u32(doc, p, b"Predictor"))
+        .unwrap_or(1);
+    let filtered = match predictor {
+        1 => false,
+        10..=15 => {
+            let p = parms.ok_or(Omitted::NotEncoded)?;
+            let colors = as_u32(doc, p, b"Colors").unwrap_or(1);
+            let bpc = as_u32(doc, p, b"BitsPerComponent").unwrap_or(8);
+            let columns = as_u32(doc, p, b"Columns").unwrap_or(1);
+            if colors != channels as u32 || bpc != depth as u32 || columns != width {
+                return Err(Omitted::NotEncoded);
+            }
+            // CMYK rows are converted sample by sample, which needs unfiltered rows.
+            if channels == 4 {
+                return Err(Omitted::NotEncoded);
+            }
+            true
+        }
+        _ => return Err(Omitted::NotEncoded),
+    };
+    let stride = super::png::row_len(width, channels, depth) + usize::from(filtered);
+    let need = stride
+        .checked_mul(height as usize)
+        .filter(|n| *n <= MAX_STREAM_BYTES)
+        .ok_or(Omitted::TooLarge)?;
+    if need > budget {
+        return Err(Omitted::Budget);
+    }
+    let raw = if names.is_empty() {
+        std::borrow::Cow::Borrowed(s.content.as_slice())
+    } else {
+        flate_decode(&s.content, need + 1)
+    };
+    if raw.len() < need {
+        return Err(Omitted::NotLoaded);
+    }
+    let mut rows = raw.into_owned();
+    rows.truncate(need);
+    let mut out_channels = channels;
+    if channels == 4 {
+        rows = rows
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| {
+                let k = 255 - p[3] as u32;
+                [0, 1, 2].map(|i| ((255 - p[i] as u32) * k / 255) as u8)
+            })
+            .collect();
+        out_channels = 3;
+    }
+    if inverted && !filtered {
+        rows.iter_mut().for_each(|b| *b = !*b);
+    } else if inverted {
+        return Err(Omitted::NotEncoded);
+    }
+    super::png::encode_samples(width, height, out_channels, depth, &rows, filtered, budget).map_err(
+        |e| match e {
+            super::png::PngError::TooBig => Omitted::Budget,
+            super::png::PngError::Undecodable => Omitted::NotEncoded,
+        },
+    )
+}
+
 /// The JPEG / JPEG 2000 bytes of an image stream, or why there are none.
 /// Leading `FlateDecode` filters in front of the JPEG are undone (bounded).
 fn encoded_payload(
@@ -537,6 +679,8 @@ struct Walk<'a> {
     ops: usize,
     /// Byte budget left for image data.
     budget: usize,
+    /// Also decode Flate / raw images to PNG.
+    flate: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -556,6 +700,7 @@ impl<'a> Walk<'a> {
             if coverage > prev.coverage {
                 prev.placed = placed;
                 prev.coverage = coverage;
+                prev.matrix = *ctm;
             }
             return;
         }
@@ -579,10 +724,43 @@ impl<'a> Walk<'a> {
                 ccitt_payload(doc, s, width, height, inverted, budget).map(|v| (v, "png"))
             } else if codec == Codec::Jbig2 {
                 jbig2_payload(doc, s, inverted, budget).map(|v| (v, "png"))
+            } else if matches!(codec, Codec::Deflate | Codec::Raw) && self.flate && !image_mask {
+                flate_payload(doc, s, width, height, inverted, budget).map(|v| (v, "png"))
             } else {
                 let format = if codec == Codec::Jpeg { "jpeg" } else { "jpx" };
                 encoded_payload(s, codec, budget).map(|v| (v, format))
             }
+        };
+        let (smask, smask_format) = match (
+            self.flate,
+            d.get(b"SMask").ok().and_then(|o| resolve(doc, o)),
+        ) {
+            (true, Some(Object::Stream(m))) => {
+                let mw = as_u32(doc, &m.dict, b"Width").unwrap_or(0);
+                let mh = as_u32(doc, &m.dict, b"Height").unwrap_or(0);
+                let names: Vec<String> = filter_names(&m.dict)
+                    .into_iter()
+                    .map(full_filter_name)
+                    .collect();
+                let got = match codec_of(&names) {
+                    Codec::Jpeg => {
+                        encoded_payload(m, Codec::Jpeg, self.budget).map(|v| (v, "jpeg"))
+                    }
+                    Codec::Deflate | Codec::Raw => {
+                        flate_payload(doc, m, mw, mh, decode_inverted(doc, &m.dict), self.budget)
+                            .map(|v| (v, "png"))
+                    }
+                    _ => Err(Omitted::NotEncoded),
+                };
+                match got {
+                    Ok((v, f)) => {
+                        self.budget -= v.len();
+                        (Some(v), Some(f))
+                    }
+                    Err(_) => (None, None),
+                }
+            }
+            _ => (None, None),
         };
         let (data, format, omitted, encoded_len) = match obj {
             Object::Stream(s) => match payload(s, self.budget) {
@@ -611,10 +789,13 @@ impl<'a> Walk<'a> {
             has_smask: d.has(b"SMask"),
             decode_inverted: inverted,
             placed,
+            matrix: *ctm,
             coverage,
             encoded_len,
             data,
             format,
+            smask,
+            smask_format,
             omitted,
         });
     }
@@ -922,6 +1103,18 @@ impl Document {
     /// was returned. Use a document from [`Document::parse_keeping_images`].
     /// `Error::Unsupported` if the page index is out of range.
     pub fn page_images(&self, idx: usize, budget: &mut usize) -> Result<PageImages> {
+        self.page_images_with(idx, budget, false)
+    }
+
+    /// [`Self::page_images`], and with `flate`, Flate-compressed and raw
+    /// images are decoded to PNG too (8-bit gray / RGB / CMYK, 1-bit gray;
+    /// see `flate_payload`), as [`crate::svg`] needs to draw them.
+    pub fn page_images_with(
+        &self,
+        idx: usize,
+        budget: &mut usize,
+        flate: bool,
+    ) -> Result<PageImages> {
         let page_id = self.page_id(idx)?;
         let doc = &self.doc;
         let page_box = inherited(doc, page_id, b"CropBox")
@@ -946,6 +1139,7 @@ impl Document {
             form_bytes: 0,
             ops: 0,
             budget: *budget,
+            flate,
         };
         walk.run(&content, resources, IDENTITY, 0, &mut Vec::new());
         *budget = walk.budget;

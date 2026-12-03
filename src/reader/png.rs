@@ -184,6 +184,164 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&h.finalize().to_be_bytes());
 }
 
+/// PNG of decoded image samples: `channels` 1 (gray) or 3 (RGB) at 8 bits, or
+/// 1-bit gray. `rows` holds `height` rows of `row_len(width, channels, depth)`
+/// bytes each; with `filtered`, every row is already preceded by a PNG filter
+/// byte (a PDF Flate stream with a PNG predictor stores exactly that). Fails
+/// with `TooBig` past `max_out` bytes.
+pub fn encode_samples(
+    width: u32,
+    height: u32,
+    channels: u8,
+    depth: u8,
+    rows: &[u8],
+    filtered: bool,
+    max_out: usize,
+) -> Result<Vec<u8>, PngError> {
+    if width == 0 || height == 0 || !matches!((channels, depth), (1, 8) | (3, 8) | (1, 1)) {
+        return Err(PngError::Undecodable);
+    }
+    let stride = row_len(width, channels, depth);
+    let step = stride + usize::from(filtered);
+    if rows.len() < step.saturating_mul(height as usize) {
+        return Err(PngError::Undecodable);
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    for r in rows.chunks_exact(step).take(height as usize) {
+        if !filtered {
+            z.write_all(&[0]).map_err(|_| PngError::Undecodable)?;
+        } else if r[0] > 4 {
+            return Err(PngError::Undecodable);
+        }
+        z.write_all(r).map_err(|_| PngError::Undecodable)?;
+        if z.get_ref().len() > max_out {
+            return Err(PngError::TooBig);
+        }
+    }
+    let idat = z.finish().map_err(|_| PngError::Undecodable)?;
+    if idat.len() + 64 > max_out {
+        return Err(PngError::TooBig);
+    }
+    let mut out = Vec::with_capacity(idat.len() + 64);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    let color_type = if channels == 3 { 2 } else { 0 };
+    ihdr.extend_from_slice(&[depth, color_type, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &idat);
+    chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
+/// Bytes in one row of samples.
+pub fn row_len(width: u32, channels: u8, depth: u8) -> usize {
+    (width as usize * channels as usize * depth as usize).div_ceil(8)
+}
+
+/// RGBA pixels of a PNG written by [`encode_samples`] or the bilevel writer:
+/// 8-bit gray or RGB, or 1-bit gray, not interlaced, any row filter. `None`
+/// for anything else or a damaged file.
+#[cfg_attr(not(feature = "raster"), allow(dead_code))]
+pub fn decode_rgba(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    use std::io::Read;
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let (mut w, mut h, mut depth, mut ctype) = (0u32, 0u32, 0u8, 0u8);
+    let mut idat = Vec::new();
+    let mut i = 8;
+    while i + 8 <= png.len() {
+        let len = u32::from_be_bytes(png[i..i + 4].try_into().ok()?) as usize;
+        let kind = &png[i + 4..i + 8];
+        let data = png.get(i + 8..i + 8 + len)?;
+        match kind {
+            b"IHDR" if len >= 13 => {
+                w = u32::from_be_bytes(data[0..4].try_into().ok()?);
+                h = u32::from_be_bytes(data[4..8].try_into().ok()?);
+                depth = data[8];
+                ctype = data[9];
+                if data[12] != 0 {
+                    return None;
+                }
+            }
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        i += 12 + len;
+    }
+    let channels: usize = match (ctype, depth) {
+        (0, 8) | (0, 1) => 1,
+        (2, 8) => 3,
+        _ => return None,
+    };
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return None;
+    }
+    let stride = row_len(w, channels as u8, depth);
+    let bpp = (channels * depth as usize).div_ceil(8).max(1);
+    let need = (stride + 1) * h as usize;
+    let mut raw = Vec::with_capacity(need);
+    flate2::read::ZlibDecoder::new(&idat[..])
+        .take(need as u64)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() < need {
+        return None;
+    }
+    let mut prev = vec![0u8; stride];
+    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+    for r in raw.chunks_exact(stride + 1) {
+        let mut row = r[1..].to_vec();
+        for x in 0..stride {
+            let a = if x >= bpp { row[x - bpp] } else { 0 };
+            let b = prev[x];
+            let c = if x >= bpp { prev[x - bpp] } else { 0 };
+            let add = match r[0] {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                4 => {
+                    let p = i16::from(a) + i16::from(b) - i16::from(c);
+                    let (pa, pb, pc) = (
+                        (p - i16::from(a)).abs(),
+                        (p - i16::from(b)).abs(),
+                        (p - i16::from(c)).abs(),
+                    );
+                    if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    }
+                }
+                _ => return None,
+            };
+            row[x] = row[x].wrapping_add(add);
+        }
+        for x in 0..w as usize {
+            match (channels, depth) {
+                (1, 1) => {
+                    let v = if row[x / 8] >> (7 - x % 8) & 1 == 1 {
+                        255
+                    } else {
+                        0
+                    };
+                    out.extend_from_slice(&[v, v, v, 255]);
+                }
+                (1, _) => out.extend_from_slice(&[row[x], row[x], row[x], 255]),
+                _ => out.extend_from_slice(&[row[x * 3], row[x * 3 + 1], row[x * 3 + 2], 255]),
+            }
+        }
+        prev = row;
+    }
+    Some((w, h, out))
+}
+
 /// Decode a PNG written here back to rows of "is black" (tests only).
 #[cfg(test)]
 pub fn decode_rows(png: &[u8]) -> Vec<Vec<bool>> {

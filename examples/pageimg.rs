@@ -2,7 +2,7 @@
 //! Usage: `cargo run --release --example pageimg -- file.pdf <page> <out-prefix>`
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let doc = pdftotext::Document::parse_keeping_images(&std::fs::read(&a[1]).unwrap()).unwrap();
+    let doc = kerani::Document::parse_keeping_images(&std::fs::read(&a[1]).unwrap()).unwrap();
     let page: usize = a[2].parse().unwrap();
     let mut budget = 64usize << 20;
     let pi = doc.page_images(page - 1, &mut budget).unwrap();

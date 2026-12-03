@@ -16,7 +16,7 @@
 // Form-XObject text is interpreted inline with its `Do` transform (CTM and form
 // /Matrix), so imposed forms land where they are drawn; see tests/robustness.rs
 // for the positioning regression tests.
-use pdftotext::Document;
+use kerani::Document;
 
 /// Maximum tolerated garbage ratio on any extracted page.
 const MAX_GARBAGE_RATIO: f64 = 0.05;

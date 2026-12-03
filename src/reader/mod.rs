@@ -29,7 +29,7 @@ use crate::{Error, Result};
 mod fax;
 pub mod images;
 mod jbig2;
-mod png;
+pub(crate) mod png;
 
 /// Hard cap on one decoded stream (content stream, form, ObjStm, xref stream).
 /// A stream that inflates past this is truncated (content) or rejected (lopdf's
@@ -201,16 +201,27 @@ pub struct Document {
 ///   structure elements, shadings, functions and shading patterns. They
 ///   become `null`.
 fn drop_unread_payloads(id: ObjectId, obj: &mut Object) -> Option<(ObjectId, Object)> {
-    drop_unread(id, obj, false)
+    drop_unread(id, obj, false, false)
 }
 
 /// [`drop_unread_payloads`] for [`Document::parse_keeping_images`]: the same
 /// filter, except image XObject payloads stay (the OCR path reads them).
 fn drop_unread_keep_images(id: ObjectId, obj: &mut Object) -> Option<(ObjectId, Object)> {
-    drop_unread(id, obj, true)
+    drop_unread(id, obj, true, false)
 }
 
-fn drop_unread(id: ObjectId, obj: &mut Object, keep_images: bool) -> Option<(ObjectId, Object)> {
+/// [`drop_unread_payloads`] for [`Document::parse_for_drawing`]: images and
+/// embedded font programs stay.
+fn drop_unread_keep_images_fonts(id: ObjectId, obj: &mut Object) -> Option<(ObjectId, Object)> {
+    drop_unread(id, obj, true, true)
+}
+
+fn drop_unread(
+    id: ObjectId,
+    obj: &mut Object,
+    keep_images: bool,
+    keep_fonts: bool,
+) -> Option<(ObjectId, Object)> {
     let dict = match &*obj {
         Object::Dictionary(d) => Some(d),
         Object::Stream(s) => Some(&s.dict),
@@ -238,10 +249,10 @@ fn drop_unread(id: ObjectId, obj: &mut Object, keep_images: bool) -> Option<(Obj
             || matches!(d.get(b"PatternType"), Ok(Object::Integer(2)));
         let unread_payload = match name(b"Subtype") {
             Some(b"Image") => !keep_images,
-            Some(b"Type1C" | b"CIDFontType0C" | b"OpenType") => true,
+            Some(b"Type1C" | b"CIDFontType0C" | b"OpenType") => !keep_fonts,
             _ => false,
         } || matches!(name(b"Type"), Some(b"Metadata" | b"EmbeddedFile"))
-            || d.has(b"Length1");
+            || (d.has(b"Length1") && !keep_fonts);
         if no_text {
             *obj = Object::Null;
         } else if let (true, Object::Stream(s)) = (unread_payload, &mut *obj) {
@@ -280,6 +291,13 @@ impl Document {
         Self::parse_with_filter(bytes, drop_unread_keep_images)
     }
 
+    /// [`Document::parse`] that keeps image payloads and embedded font
+    /// programs, for drawing pages ([`Document::page_png`]). Takes the most
+    /// memory of the three.
+    pub fn parse_for_drawing(bytes: &[u8]) -> Result<Self> {
+        Self::parse_with_filter(bytes, drop_unread_keep_images_fonts)
+    }
+
     fn parse_with_filter(bytes: &[u8], filter: lopdf::FilterFunc) -> Result<Self> {
         let opts = LoadOptions {
             max_decompressed_size: Some(MAX_STREAM_BYTES),
@@ -309,7 +327,17 @@ impl Document {
         self.pages.len()
     }
 
-    fn page_id(&self, idx: usize) -> Result<ObjectId> {
+    #[cfg_attr(not(feature = "raster"), allow(dead_code))]
+    pub(crate) fn lo(&self) -> &LoDoc {
+        &self.doc
+    }
+
+    #[cfg_attr(not(feature = "raster"), allow(dead_code))]
+    pub(crate) fn shared(&self) -> &crate::text::Shared {
+        &self.shared
+    }
+
+    pub(crate) fn page_id(&self, idx: usize) -> Result<ObjectId> {
         self.pages.get(idx).copied().ok_or_else(|| {
             Error::Unsupported(format!(
                 "page {} out of {} total",
@@ -344,6 +372,13 @@ impl Document {
     pub fn extract_text_mode(&self, idx: usize, mode: crate::text::Mode) -> Result<String> {
         let page_id = self.page_id(idx)?;
         Ok(crate::text::page_text_with_headers(&self.doc, &self.shared, page_id, mode)?.0)
+    }
+
+    /// Text spans and painted paths of page `idx` (0-based), in page space.
+    /// See [`crate::geometry`].
+    pub fn page_geometry(&self, idx: usize) -> Result<crate::geometry::Geometry> {
+        let page_id = self.page_id(idx)?;
+        crate::text::page_geometry(&self.doc, &self.shared, page_id, idx + 1)
     }
 
     /// Readable Unicode text for page `idx` PLUS its section headers (detected

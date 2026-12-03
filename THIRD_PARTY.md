@@ -10,6 +10,10 @@ terms:
 | lopdf 0.44.0, with a patch to its encrypted-document loader | `vendor/lopdf/` | MIT, `vendor/lopdf/LICENSE` |
 | fax (CCITT G3/G4 decoder) | crates.io | MIT |
 | hayro-jbig2 (JBIG2 decoder) and its hayro-ccitt dependency (MMR) | crates.io | Apache-2.0 OR MIT |
+| tiny-skia (path filling and stroking, `raster` feature) | crates.io | BSD-3-Clause |
+| ttf-parser (TrueType / CFF glyph outlines, `raster` feature) | crates.io | MIT OR Apache-2.0 |
+| zune-jpeg (JPEG decoding, `raster` feature) | crates.io | MIT OR Apache-2.0 OR Zlib |
+| Liberation Sans 2, subset and renamed Kerani Fallback Sans (text in fonts the PDF does not embed, `raster` feature) | `src/data/fonts/` | SIL OFL 1.1, `src/data/fonts/OFL.txt` |
 | flate2, crc32fast, wasm-bindgen, serde and their dependencies | crates.io | MIT and/or Apache-2.0 |
 
 The test corpus (`corpus/manuals.tsv`) lists public manuals by URL and

@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use pdftotext::{extract, Document, Error, Options};
+use kerani::{extract, Document, Error, Options};
 
 /// Minimal PDF assembler: numbered objects + an automatically computed xref. A
 /// later definition of the same object number replaces the earlier one.
@@ -955,8 +955,7 @@ fn raw_mode_still_follows_the_content_stream() {
     );
     let doc = Document::parse(&pdf).unwrap();
     assert_eq!(
-        doc.extract_text_mode(0, pdftotext::text::Mode::Raw)
-            .unwrap(),
+        doc.extract_text_mode(0, kerani::text::Mode::Raw).unwrap(),
         "second\nfirst\n"
     );
     assert_eq!(doc.extract_text(0, false).unwrap(), "first\nsecond\n");

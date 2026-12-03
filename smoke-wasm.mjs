@@ -1,11 +1,11 @@
 // Phase 1 smoke: load the wasm-pack nodejs pkg, call extract_pdf(bytes, layout),
 // assert the return shape + that text decodes through wasm (WinAnsi smart quote:
 // 0x92 → U+2019 — the gap #1 path). Run:
-//   wasm-pack build --target nodejs --release --out-dir pkg-nodejs --out-name pdftotext && bun smoke-wasm.mjs
+//   wasm-pack build --target nodejs --release --out-dir pkg-nodejs --out-name kerani && bun smoke-wasm.mjs
 // (bundler-target glue needs a real bundler; nodejs target runs under bun/node.)
 
 import { readFileSync } from 'node:fs';
-import { extract_pdf, page_images } from './pkg-nodejs/pdftotext.js';
+import { extract_pdf, page_images } from './pkg-nodejs/kerani.js';
 
 const enc = (s) => new TextEncoder().encode(s);
 function concat(a, b) {
@@ -148,11 +148,11 @@ try {
 //    a wasm trap poisons the instance; the loader detaches the old memory (grow(0)) and re-instantiates.
 //    Needs `wasm-pack build --target bundler` output in ./pkg (scripts/build-pdftotext-wasm.sh).
 try {
-  const bg = await import('./pkg/pdftotext_bg.js');
-  const wasmBytes = readFileSync(new URL('./pkg/pdftotext_bg.wasm', import.meta.url));
+  const bg = await import('./pkg/kerani_bg.js');
+  const wasmBytes = readFileSync(new URL('./pkg/kerani_bg.wasm', import.meta.url));
   const mod = await WebAssembly.compile(wasmBytes);
   const instantiate = async () => {
-    const inst = await WebAssembly.instantiate(mod, { './pdftotext_bg.js': bg });
+    const inst = await WebAssembly.instantiate(mod, { './kerani_bg.js': bg });
     bg.__wbg_set_wasm(inst.exports);
     return inst.exports;
   };
@@ -181,16 +181,16 @@ try {
   check('trap-recovery section ran', false, String(e));
 }
 
-// 7. Memory ceiling (pdftotext-rs/build.rs `--max-memory`), against the bundler glue as the
+// 7. Memory ceiling (kerani/build.rs `--max-memory`), against the bundler glue as the
 //    Worker loader uses it: a document that needs more than the ceiling traps INSIDE wasm with
 //    the allocation-failure flag set (the loader maps that to WasmMemoryLimitError and routes the
 //    PDF to the container), and a fresh instance of the same compiled Module works afterwards.
 try {
   const MAX = 80 * 1024 * 1024; // build.rs WASM_MAX_MEMORY
-  const bg = await import('./pkg/pdftotext_bg.js');
-  const mod = await WebAssembly.compile(readFileSync(new URL('./pkg/pdftotext_bg.wasm', import.meta.url)));
+  const bg = await import('./pkg/kerani_bg.js');
+  const mod = await WebAssembly.compile(readFileSync(new URL('./pkg/kerani_bg.wasm', import.meta.url)));
   const fresh = async () => {
-    const inst = await WebAssembly.instantiate(mod, { './pdftotext_bg.js': bg });
+    const inst = await WebAssembly.instantiate(mod, { './kerani_bg.js': bg });
     bg.__wbg_set_wasm(inst.exports);
     return inst.exports;
   };

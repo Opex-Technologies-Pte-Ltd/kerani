@@ -1,4 +1,4 @@
-use pdftotext::Document;
+use kerani::Document;
 fn main() {
     let p = std::env::args().nth(1).unwrap();
     let doc = Document::parse(&std::fs::read(&p).unwrap()).unwrap();

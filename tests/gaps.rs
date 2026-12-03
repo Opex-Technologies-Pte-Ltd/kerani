@@ -6,7 +6,7 @@
 //! (Gap #2 — array-form ToUnicode — is a unit test in `cmap.rs`; #3 AGL scope is
 //! documented in `agl.rs`.) These run unconditionally (no corpus env needed).
 
-use pdftotext::Document;
+use kerani::Document;
 
 /// Build a 1-page PDF: obj1 Catalog, obj2 Pages, obj3 Page (Resources inline
 /// with /F1 → obj5), obj4 content stream, obj5 the given font dict. xref offsets

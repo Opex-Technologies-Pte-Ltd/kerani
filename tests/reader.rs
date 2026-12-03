@@ -4,7 +4,7 @@
 //! no external PDF, no license exposure. A corpus-gated test exercises real
 //! real manuals when `PDFTOTEXT_CORPUS_DIR` is set (run locally, not in CI).
 
-use pdftotext::Document;
+use kerani::Document;
 
 /// Build a minimal but spec-valid PDF with `num_pages` pages, each carrying a
 /// one-text-show content stream `BT (Page k) Tj ET`. Cross-reference offsets are

@@ -18,10 +18,13 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - run: cargo clippy --all-targets --features raster -- -D warnings
+      - run: cargo test --features raster
       - name: WebAssembly build and smoke test
         run: |
           curl -sSf https://rustwasm.github.io/wasm-pack/installer/init.sh | sh
-          wasm-pack build --target bundler --release
-          wasm-pack build --target nodejs --release --out-dir pkg-nodejs --out-name pdftotext
+          wasm-pack build --target bundler --release --out-name kerani
+          wasm-pack build --target nodejs --release --out-dir pkg-nodejs --out-name kerani
+          wasm-pack build --target web --release --out-dir pkg-web --out-name kerani -- --features raster
       - uses: oven-sh/setup-bun@v2
       - run: bun smoke-wasm.mjs

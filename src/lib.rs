@@ -1,14 +1,20 @@
-//! pdftotext — clean-room PDF text extraction (ISO 32000-2).
+//! kerani — clean-room PDF reader (ISO 32000-2): text, page geometry, SVG
+//! pages and embedded images.
 //!
 //! Library entry points used by the `pdftotext` binary, the wasm bridge and the
 //! tests: the reader (`reader`), content interpreter (`content`) and text layer
-//! (`text`) turn a PDF into per-page Unicode text.
+//! (`text`) turn a PDF into per-page Unicode text; [`geometry`] gives what a
+//! page draws with positions, and [`svg`] draws it.
 //!
 //! See `README.md` for the clean-room contribution rules.
 
 pub mod content;
 pub mod errors;
+pub mod geometry;
+#[cfg(feature = "raster")]
+pub mod raster;
 pub mod reader;
+pub mod svg;
 pub mod text;
 
 /// WebAssembly bridge for the Cloudflare Worker — the same lib compiled to
@@ -16,9 +22,13 @@ pub mod text;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
-pub use content::{collect_runs, TextRun};
+pub use content::{collect_runs, PaintedPath, Seg, TextRun};
 pub use errors::{Error, Result};
+pub use geometry::{Geometry, PathItem, TextSpan};
+#[cfg(feature = "raster")]
+pub use raster::RasterOptions;
 pub use reader::Document;
+pub use svg::SvgOptions;
 
 /// Extraction options. Mirrors poppler's `pdftotext` CLI flags.
 #[derive(Debug, Clone)]
@@ -151,6 +161,66 @@ pub fn extract(bytes: &[u8], opts: &Options) -> Result<Vec<PageText>> {
         pages.push(PageText { text });
     }
     Ok(pages)
+}
+
+/// Page geometry (text spans and painted paths, see [`geometry`]) for the
+/// pages in `opts`' range. Same errors as [`extract`]; `layout`/`raw` are
+/// ignored.
+pub fn geometry(bytes: &[u8], opts: &Options) -> Result<Vec<Geometry>> {
+    if !looks_like_pdf(bytes) {
+        return Err(Error::NotPdf);
+    }
+    let doc = Document::parse(bytes)?;
+    let total = u32::try_from(doc.page_count()).unwrap_or(u32::MAX);
+    if total == 0 {
+        return Err(Error::Unsupported("no pages found in page tree".into()));
+    }
+    let Some((first, last)) = slice_range(total, opts) else {
+        return Err(Error::Unsupported(format!(
+            "page range {}..{} is outside the document's {total} pages",
+            opts.first_page,
+            opts.last_page.map_or(total.to_string(), |l| l.to_string()),
+        )));
+    };
+    (first..=last)
+        .map(|i| doc.page_geometry((i - 1) as usize))
+        .collect()
+}
+
+/// Page `page` (1-based), or part of it, as an RGB PNG (see [`raster`]).
+#[cfg(feature = "raster")]
+pub fn png(bytes: &[u8], page: u32, opts: &RasterOptions) -> Result<Vec<u8>> {
+    if !looks_like_pdf(bytes) {
+        return Err(Error::NotPdf);
+    }
+    let doc = Document::parse_for_drawing(bytes)?;
+    let total = doc.page_count();
+    if page == 0 || page as usize > total {
+        return Err(Error::Unsupported(format!(
+            "page {page} is outside the document's {total} pages"
+        )));
+    }
+    doc.page_png(page as usize - 1, opts)
+}
+
+/// Page `page` (1-based) as SVG (see [`svg`]). Images are embedded when
+/// `opts.images` is set.
+pub fn svg(bytes: &[u8], page: u32, opts: &SvgOptions) -> Result<String> {
+    if !looks_like_pdf(bytes) {
+        return Err(Error::NotPdf);
+    }
+    let doc = if opts.images {
+        Document::parse_keeping_images(bytes)?
+    } else {
+        Document::parse(bytes)?
+    };
+    let total = doc.page_count();
+    if page == 0 || page as usize > total {
+        return Err(Error::Unsupported(format!(
+            "page {page} is outside the document's {total} pages"
+        )));
+    }
+    doc.page_svg(page as usize - 1, opts)
 }
 
 #[cfg(test)]

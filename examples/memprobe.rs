@@ -36,7 +36,7 @@ fn main() {
     let bytes = std::fs::read(&path).expect("read");
     let base = LIVE.load(Relaxed);
     PEAK.store(base, Relaxed);
-    let doc = pdftotext::Document::parse(&bytes).expect("parse");
+    let doc = kerani::Document::parse(&bytes).expect("parse");
     println!(
         "parse: held={} peak={}",
         mb(LIVE.load(Relaxed) - base),

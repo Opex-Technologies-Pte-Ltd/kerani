@@ -1,13 +1,13 @@
 [package]
-name = "pdftotext-rs"
+name = "kerani"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-repository = "https://github.com/Opex-Technologies-Pte-Ltd/pdftotext-rs"
+repository = "https://github.com/Opex-Technologies-Pte-Ltd/kerani"
 readme = "README.md"
-keywords = ["pdf", "text-extraction", "pdftotext", "wasm", "cjk"]
-categories = ["text-processing", "command-line-utilities", "wasm"]
-description = "Clean-room PDF text extraction (ISO 32000-2) that reads equipment manuals correctly. Drop-in for poppler's pdftotext CLI; also builds to WebAssembly."
+keywords = ["pdf", "text-extraction", "engineering-drawing", "svg", "wasm"]
+categories = ["text-processing", "command-line-utilities", "wasm", "graphics"]
+description = "Clean-room PDF reader (ISO 32000-2) for manuals and engineering drawings: text, page geometry, SVG pages and embedded images. Ships a drop-in for poppler's pdftotext CLI; also builds to WebAssembly."
 license = "Apache-2.0"
 # OPEXMX.md is the monorepo copy's notes; it is not part of the public crate.
 exclude = ["OPEXMX.md", ".github/", "smoke-wasm.mjs", "corpus/pdfs/"]
@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 # Library target exposes internals for integration tests + parity harness.
 [lib]
-name = "pdftotext"
+name = "kerani"
 path = "src/lib.rs"
 crate-type = ["rlib", "cdylib"]
 
@@ -34,6 +34,9 @@ fax = "0.3"
 # No default features: `image` pulls the image crate, `simd` unsafe SIMD code.
 hayro-jbig2 = { version = "0.4", default-features = false, features = ["std"] }
 crc32fast = "1"
+tiny-skia = { version = "0.11", default-features = false, features = ["std"], optional = true }
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "glyph-names"], optional = true }
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"], optional = true }
 
 # lopdf is target-specific so the wasm build can drop its default features
 # (chrono/jiff/rayon/time) and enable `wasm_js` (getrandom JS backend) without
@@ -72,6 +75,12 @@ panic = "abort"
 # https://github.com/J-F-Liu/lopdf/pull/671 -- drop this once released.
 [patch.crates-io]
 lopdf = { path = "vendor/lopdf" }
+
+[features]
+# Rasterising pages (src/raster): tiny-skia fills and strokes (BSD-3-Clause),
+# ttf-parser reads embedded TrueType / CFF glyph outlines (MIT OR Apache-2.0),
+# zune-jpeg decodes JPEG images (MIT OR Apache-2.0 OR Zlib).
+raster = ["dep:tiny-skia", "dep:ttf-parser", "dep:zune-jpeg"]
 
 # The JBIG2 codec is ~50x slower unoptimised; a 600-dpi page takes seconds in
 # a debug test build otherwise.

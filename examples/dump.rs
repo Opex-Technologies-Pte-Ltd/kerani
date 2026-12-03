@@ -3,7 +3,7 @@
 //!
 //! Usage: `cargo run --example dump -- path/to/file.pdf [page_index]`
 
-use pdftotext::Document;
+use kerani::Document;
 
 fn main() {
     let path = std::env::args()

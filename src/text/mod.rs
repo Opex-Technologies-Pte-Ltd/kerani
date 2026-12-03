@@ -45,6 +45,12 @@ const MAX_FORMS_PER_PAGE: usize = 50_000;
 /// Max text runs / output characters kept per page; the rest is dropped.
 const MAX_RUNS_PER_PAGE: usize = 200_000;
 const MAX_CHARS_PER_PAGE: usize = 8 << 20;
+/// Geometry limits per page: paths and their total segments. A CAD drawing
+/// has tens of thousands; past these the rest are dropped and flagged.
+/// Image placements kept per page (geometry).
+const MAX_IMAGES_PER_PAGE: usize = 10_000;
+const MAX_PATHS_PER_PAGE: usize = 200_000;
+const MAX_SEGS_PER_PAGE: usize = 2_000_000;
 
 /// Total decoded content bytes interpreted across one document (pages + forms).
 /// ~1 GiB is minutes of lexing; beyond it the input is treated as a bomb.
@@ -145,6 +151,11 @@ struct Run {
     /// a word break, whatever its measured width (justified text shrinks
     /// spaces with a negative `Tw`), unless the line is letter-spaced.
     after_blank: bool,
+    /// Not painted (text render mode 3 or 7).
+    invisible: bool,
+    fill_rgb: [u8; 3],
+    /// `font::BOLD` / `font::ITALIC` bits.
+    style: u8,
 }
 
 /// Resource lookup for one content-stream scope (a page or a Form XObject).
@@ -162,6 +173,14 @@ impl<'a> Scope<'a> {
             resources,
             fonts: HashMap::new(),
         }
+    }
+
+    /// The font dictionary named `name` in this scope.
+    fn font_object(&self, doc: &'a LoDoc, name: &str) -> Option<&'a Object> {
+        self.resources.iter().find_map(|res| {
+            let fonts = res.get(b"Font").ok().and_then(|o| deref_dict(doc, o))?;
+            Some(deref_object(doc, fonts.get(name.as_bytes()).ok()?))
+        })
     }
 
     fn font(&mut self, doc: &'a LoDoc, shared: &Shared, name: &str) -> Option<Arc<ResolvedFont>> {
@@ -207,6 +226,17 @@ struct Walker<'a> {
     /// Run/char cap reached: stop interpreting, keep what we have.
     full: bool,
     error: Option<Error>,
+    /// Painted paths, when the caller asked for geometry.
+    paths: Option<Vec<crate::geometry::PathItem>>,
+    /// Path segments still accepted on this page.
+    segs_left: usize,
+    /// Style bits of the font of the string being shown.
+    style: u8,
+    /// Image XObjects drawn (geometry only).
+    images: Vec<crate::geometry::ImageUse>,
+    /// Shown strings with their fonts, for drawing glyphs (display list only).
+    glyphs: Option<Vec<GlyphRun<'a>>>,
+    paths_truncated: bool,
 }
 
 impl Walker<'_> {
@@ -272,6 +302,9 @@ impl Walker<'_> {
                 vertical,
                 gap,
                 after_blank,
+                invisible: run.invisible,
+                fill_rgb: run.fill_rgb,
+                style: self.style,
             }),
         }
         if self.runs.len() >= MAX_RUNS_PER_PAGE || self.chars >= MAX_CHARS_PER_PAGE {
@@ -289,6 +322,22 @@ impl<'a> Sink for Walker<'a> {
             (Some(name), Some(scope)) => scope.font(doc, shared, name),
             _ => None,
         };
+        if let (Some(glyphs), Some(paths)) = (self.glyphs.as_mut(), self.paths.as_ref()) {
+            if glyphs.len() < MAX_RUNS_PER_PAGE && !matches!(run.paint.render_mode, 3 | 7) {
+                let object = run
+                    .font
+                    .as_deref()
+                    .and_then(|name| self.scopes.last()?.font_object(doc, name));
+                glyphs.push(GlyphRun {
+                    font: object,
+                    resolved: font.clone(),
+                    bytes: run.bytes.clone(),
+                    paint: run.paint,
+                    fill_rgb: run.fill_rgb,
+                    z: paths.len(),
+                });
+            }
+        }
         let decode = |bytes: &[u8]| -> (String, Advance) {
             match &font {
                 Some(f) => (f.decode(bytes), f.advance(bytes)),
@@ -306,6 +355,7 @@ impl<'a> Sink for Walker<'a> {
             }
         };
         let (decoded, adv) = decode(&run.bytes);
+        self.style = font.as_ref().map_or(0, |f| f.style());
         if self.full || decoded.is_empty() {
             return adv;
         }
@@ -376,6 +426,25 @@ impl<'a> Sink for Walker<'a> {
             return;
         }
         let Some(form) = form_xobject(doc, id) else {
+            if let Some(paths) = &self.paths {
+                if is_image_xobject(doc, id) && self.images.len() < MAX_IMAGES_PER_PAGE {
+                    self.images.push(crate::geometry::ImageUse {
+                        object: (id.0, id.1),
+                        matrix: *ctm,
+                        z: paths.len(),
+                        bbox: crate::geometry::bbox_of(
+                            [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+                                .into_iter()
+                                .map(|(x, y)| {
+                                    (
+                                        ctm[0] * x + ctm[2] * y + ctm[4],
+                                        ctm[1] * x + ctm[3] * y + ctm[5],
+                                    )
+                                }),
+                        ),
+                    });
+                }
+            }
             return;
         };
         if self.forms_left == 0 {
@@ -449,6 +518,72 @@ impl<'a> Sink for Walker<'a> {
                 !covered
             });
         }
+    }
+
+    fn wants_paths(&self) -> bool {
+        self.paths.is_some()
+    }
+
+    fn ext_gstate_line(&mut self, name: &str) -> (Option<f32>, Option<Vec<f32>>) {
+        let doc = self.doc;
+        let Some(gs) = self.scopes.last().and_then(|sc| {
+            sc.resources.iter().find_map(|res| {
+                let all = res
+                    .get(b"ExtGState")
+                    .ok()
+                    .and_then(|o| deref_dict(doc, o))?;
+                all.get(name.as_bytes())
+                    .ok()
+                    .and_then(|o| deref_dict(doc, o))
+            })
+        }) else {
+            return (None, None);
+        };
+        let num = |o: &Object| match deref_object(doc, o) {
+            Object::Integer(i) => Some(*i as f32),
+            Object::Real(r) => Some(*r),
+            _ => None,
+        };
+        let lw = gs.get(b"LW").ok().and_then(num);
+        // `/D [[dash array] phase]`.
+        let dash = gs
+            .get(b"D")
+            .ok()
+            .and_then(|o| deref_object(doc, o).as_array().ok())
+            .and_then(|a| a.first())
+            .and_then(|o| deref_object(doc, o).as_array().ok())
+            .map(|dashes| {
+                dashes
+                    .iter()
+                    .take(16)
+                    .map(|d| num(d).unwrap_or(-1.0))
+                    .collect::<Vec<f32>>()
+            });
+        (lw, dash)
+    }
+
+    fn path(&mut self, p: crate::content::PaintedPath) {
+        let Some(paths) = self.paths.as_mut() else {
+            return;
+        };
+        if p.segs.len() > self.segs_left || paths.len() >= MAX_PATHS_PER_PAGE {
+            self.paths_truncated = true;
+            return;
+        }
+        self.segs_left -= p.segs.len();
+        let bbox = crate::geometry::bbox_of(crate::geometry::seg_points(&p.segs));
+        paths.push(crate::geometry::PathItem {
+            segs: p.segs,
+            stroke: p.stroke,
+            fill: p.fill,
+            even_odd: p.even_odd,
+            line_width: p.line_width,
+            stroke_rgb: p.stroke_rgb,
+            fill_rgb: p.fill_rgb,
+            dash: p.dash,
+            fill_pattern: p.fill_pattern,
+            bbox,
+        });
     }
 
     fn ext_gstate_transparent(&mut self, name: &str) -> Option<bool> {
@@ -543,6 +678,12 @@ pub fn page_text_with_headers(
         fills_left: 2_000,
         full: false,
         error: None,
+        paths: None,
+        segs_left: 0,
+        paths_truncated: false,
+        style: 0,
+        images: Vec::new(),
+        glyphs: None,
     };
     interpret(&content, IDENTITY, &mut walker);
     if let Some(e) = walker.error {
@@ -562,6 +703,206 @@ pub fn page_text_with_headers(
 /// Extract readable text for a page (no header detection).
 pub fn page_text(doc: &LoDoc, shared: &Shared, page_id: ObjectId, mode: Mode) -> Result<String> {
     Ok(page_text_with_headers(doc, shared, page_id, mode)?.0)
+}
+
+/// Text spans and painted paths of a page, in page space (see
+/// [`crate::geometry`]). `page_no` is the 1-based number reported back.
+/// One shown string, kept for drawing its glyphs (see [`page_display_list`]).
+#[cfg_attr(not(feature = "raster"), allow(dead_code))]
+pub(crate) struct GlyphRun<'a> {
+    /// The font dictionary, when the font resource was found.
+    pub font: Option<&'a Object>,
+    pub resolved: Option<Arc<ResolvedFont>>,
+    pub bytes: Vec<u8>,
+    pub paint: crate::content::GlyphState,
+    pub fill_rgb: [u8; 3],
+    /// Paths painted before it.
+    pub z: usize,
+}
+
+pub fn page_geometry(
+    doc: &LoDoc,
+    shared: &Shared,
+    page_id: ObjectId,
+    page_no: usize,
+) -> Result<crate::geometry::Geometry> {
+    Ok(walk_page(doc, shared, page_id, page_no, false)?.0)
+}
+
+/// [`page_geometry`] plus every visible shown string with its font, in paint
+/// order relative to the paths: what a renderer draws.
+#[cfg_attr(not(feature = "raster"), allow(dead_code))]
+pub(crate) fn page_display_list<'a>(
+    doc: &'a LoDoc,
+    shared: &'a Shared,
+    page_id: ObjectId,
+    page_no: usize,
+) -> Result<(crate::geometry::Geometry, Vec<GlyphRun<'a>>)> {
+    walk_page(doc, shared, page_id, page_no, true)
+}
+
+fn walk_page<'a>(
+    doc: &'a LoDoc,
+    shared: &'a Shared,
+    page_id: ObjectId,
+    page_no: usize,
+    glyphs: bool,
+) -> Result<(crate::geometry::Geometry, Vec<GlyphRun<'a>>)> {
+    let content = page_content_raw(doc, page_id);
+    if !shared.charge(content.len()) {
+        return Err(Error::Limit(
+            "decoded content budget exhausted (decompression bomb?)".into(),
+        ));
+    }
+    let mut walker = Walker {
+        doc,
+        shared,
+        scopes: vec![Scope::new(page_resources(doc, page_id))],
+        active: Vec::new(),
+        forms_left: MAX_FORMS_PER_PAGE,
+        runs: Vec::new(),
+        chars: 0,
+        after_blank: false,
+        fills_left: 2_000,
+        full: false,
+        error: None,
+        paths: Some(Vec::new()),
+        segs_left: MAX_SEGS_PER_PAGE,
+        paths_truncated: false,
+        style: 0,
+        images: Vec::new(),
+        glyphs: glyphs.then(Vec::new),
+    };
+    interpret(&content, IDENTITY, &mut walker);
+    if let Some(e) = walker.error {
+        return Err(e);
+    }
+    let page_box = page_box(doc, page_id);
+    clip_to_page(&mut walker.runs, page_box);
+    let runs = drop_overdraw(std::mem::take(&mut walker.runs));
+    let glyph_runs = walker.glyphs.take().unwrap_or_default();
+    Ok((
+        crate::geometry::Geometry {
+            page: page_no,
+            page_box,
+            rotate: page_rotate(doc, page_id),
+            texts: spans(&runs),
+            images: std::mem::take(&mut walker.images),
+            paths: walker.paths.take().unwrap_or_default(),
+            paths_truncated: walker.paths_truncated,
+        },
+        glyph_runs,
+    ))
+}
+
+/// Join runs into spans: consecutive runs (stream order) on the same baseline,
+/// of similar size, where the next starts at most about a space after the
+/// previous ends. A gap wider than the run's word-gap threshold, or a space
+/// glyph before it, becomes one space.
+fn spans(runs: &[Run]) -> Vec<crate::geometry::TextSpan> {
+    use crate::geometry::{bbox_of, TextSpan};
+    let mut out: Vec<TextSpan> = Vec::new();
+    // Unit baseline direction of the span being built.
+    let mut dir = (1.0f32, 0.0f32);
+    for r in runs {
+        if r.text.trim().is_empty() {
+            continue;
+        }
+        let size = r.size.max(0.1);
+        let joined = out.last_mut().and_then(|s| {
+            let similar = (r.size / s.size.max(0.1)).clamp(0.0, 10.0);
+            if !(0.8..=1.25).contains(&similar)
+                || s.invisible != r.invisible
+                || s.color != r.fill_rgb
+                || s.bold != (r.style & font::BOLD != 0)
+                || s.italic != (r.style & font::ITALIC != 0)
+            {
+                return None;
+            }
+            let (vx, vy) = (r.x - s.end_x, r.y - s.end_y);
+            let along = vx * dir.0 + vy * dir.1;
+            let across = (vy * dir.0 - vx * dir.1).abs();
+            // Kerning pulls a glyph back into the previous one by up to ~0.2 em.
+            let fits = across <= 0.2 * size && along >= -0.3 * size && along <= 0.6 * size;
+            fits.then_some((s, along))
+        });
+        match joined {
+            Some((s, along)) => {
+                if (along > r.gap || r.after_blank) && !s.text.ends_with(' ') {
+                    s.text.push(' ');
+                }
+                s.text.push_str(&r.text);
+                s.end_x = r.end_x;
+                s.end_y = r.end_y;
+            }
+            None => {
+                let (dx, dy) = (r.end_x - r.x, r.end_y - r.y);
+                let len = dx.hypot(dy);
+                dir = if len > 1e-3 && len.is_finite() {
+                    (dx / len, dy / len)
+                } else {
+                    (1.0, 0.0)
+                };
+                out.push(TextSpan {
+                    text: r.text.clone(),
+                    x: r.x,
+                    y: r.y,
+                    end_x: r.end_x,
+                    end_y: r.end_y,
+                    size: r.size,
+                    bbox: [0.0; 4],
+                    invisible: r.invisible,
+                    color: r.fill_rgb,
+                    bold: r.style & font::BOLD != 0,
+                    italic: r.style & font::ITALIC != 0,
+                });
+            }
+        }
+    }
+    for s in &mut out {
+        s.text = s.text.trim().to_string();
+        // Ink box: baseline start/end moved down 0.2 em and up 0.8 em,
+        // perpendicular to the baseline.
+        let (dx, dy) = (s.end_x - s.x, s.end_y - s.y);
+        let len = dx.hypot(dy);
+        let (ux, uy) = if len > 1e-3 && len.is_finite() {
+            (dx / len, dy / len)
+        } else {
+            (1.0, 0.0)
+        };
+        let (nx, ny) = (-uy, ux);
+        let (lo, hi) = (-0.2 * s.size, 0.8 * s.size);
+        s.bbox = bbox_of(
+            [
+                (s.x + nx * lo, s.y + ny * lo),
+                (s.x + nx * hi, s.y + ny * hi),
+                (s.end_x + nx * lo, s.end_y + ny * lo),
+                (s.end_x + nx * hi, s.end_y + ny * hi),
+            ]
+            .into_iter(),
+        );
+    }
+    out
+}
+
+/// `/Rotate`, inherited from ancestor `Pages` nodes, normalised to 0/90/180/270.
+fn page_rotate(doc: &LoDoc, page_id: ObjectId) -> i32 {
+    const MAX_ANCESTORS: usize = 64;
+    let mut seen = vec![page_id];
+    let mut node = doc.get_dictionary(page_id).ok();
+    while let Some(d) = node {
+        if let Some(Object::Integer(r)) = d.get(b"Rotate").ok().map(|o| deref_object(doc, o)) {
+            return ((*r % 360 + 360) % 360 / 90 * 90) as i32;
+        }
+        node = match d.get(b"Parent") {
+            Ok(Object::Reference(p)) if !seen.contains(p) && seen.len() < MAX_ANCESTORS => {
+                seen.push(*p);
+                doc.get_dictionary(*p).ok()
+            }
+            _ => None,
+        };
+    }
+    0
 }
 
 /// Detect section headers from per-run font sizes: a run ≥130% of the body
@@ -1217,6 +1558,15 @@ fn form_xobject(doc: &LoDoc, obj_id: ObjectId) -> Option<&Stream> {
     }
 }
 
+fn is_image_xobject(doc: &LoDoc, obj_id: ObjectId) -> bool {
+    let dict = match doc.get_object(obj_id) {
+        Ok(Object::Stream(s)) => &s.dict,
+        Ok(Object::Dictionary(d)) => d,
+        _ => return false,
+    };
+    matches!(dict.get(b"Subtype").ok(), Some(Object::Name(n)) if n == b"Image")
+}
+
 /// The form's `/Matrix` (default identity), if it is a well-formed 6-number array.
 fn form_matrix(doc: &LoDoc, form: &Stream) -> Option<Matrix> {
     let arr = deref_object(doc, form.dict.get(b"Matrix").ok()?)
@@ -1251,6 +1601,9 @@ mod tests {
             vertical: false,
             gap: 1.5,
             after_blank: false,
+            invisible: false,
+            fill_rgb: [0, 0, 0],
+            style: 0,
         }
     }
 

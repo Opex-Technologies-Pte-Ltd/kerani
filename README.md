@@ -1,9 +1,15 @@
-# pdftotext-rs
+# kerani
 
-A clean-room PDF text extractor in Rust, built from the PDF specification and
-tested on real equipment manuals. It is a drop-in for poppler's `pdftotext`
-command line, a Rust library, and a WebAssembly module small enough to run
-inside a Cloudflare Worker or a browser tab.
+A clean-room PDF reader in Rust, built from the PDF specification and tested
+on real equipment manuals and engineering drawings. *Kerani* is Malay for clerk:
+it reads the paperwork. It extracts text (a drop-in for poppler's `pdftotext`
+command line), the geometry of a page (text pieces and every line and curve,
+with positions), the page as SVG, and the embedded images of scanned pages. It
+is a Rust library and a WebAssembly module small enough to run inside a
+Cloudflare Worker or a browser tab.
+
+Formerly `pdftotext-rs` (the text extractor alone; that crate stays on
+crates.io at 0.1.0).
 
 It exists because maintenance software has to read machine manuals, and
 manuals are where ordinary extractors fail. It was built by Opex Technologies
@@ -68,16 +74,16 @@ checks every page for glyph garbage.
 
 | | Install | Use |
 |---|---|---|
-| Command line | `cargo install pdftotext-rs` | `pdftotext manual.pdf -` |
-| Rust | `cargo add pdftotext-rs` | `use pdftotext::Document;` |
-| JavaScript / TypeScript | `npm i pdftotext-rs` | `import init, { extract_pdf } from 'pdftotext-rs'` |
+| Command line | `cargo install kerani` | `pdftotext manual.pdf -` |
+| Rust | `cargo add kerani` | `use kerani::Document;` |
+| JavaScript / TypeScript | `npm i kerani` | `import init, { extract_pdf } from 'kerani'` |
 
 ### Command line
 
 The binary is called `pdftotext`, so it can stand in for poppler's.
 
 ```
-pdftotext [-layout|-raw] [-enc UTF-8] [-f N] [-l N] [-nopgbrk] [-q] <file.pdf> [out.txt|-]
+pdftotext [-layout|-raw|-geometry|-svg|-png] [-enc UTF-8] [-f N] [-l N] [-nopgbrk] [-q] <file.pdf> [out.txt|-]
 pdftotext -layout -enc UTF-8 manual.pdf -      # pages separated by \f
 ```
 
@@ -92,16 +98,19 @@ Three arrangements, as in poppler:
   the column matching its position, so tables and side-by-side columns stay
   visibly apart.
 - **`-raw`: content-stream order**, with spaces and line breaks placed by
-  position. Exit codes: `0` success, `2` failure, `3`
+  position.
+
+`-geometry` prints JSON instead of text: see [Page geometry](#page-geometry).
+`-svg` prints one page (`-f`, default 1) as SVG: see [Pages as SVG](#pages-as-svg).
+
+Exit codes: `0` success, `2` failure, `3`
 encrypted (needs a password), `4` refused as a resource bomb. A page range
 outside the document is an error.
 
 ### Rust
 
-The package is `pdftotext-rs`; the library is imported as `pdftotext`.
-
 ```rust
-let doc = pdftotext::Document::parse(&std::fs::read("manual.pdf")?)?;
+let doc = kerani::Document::parse(&std::fs::read("manual.pdf")?)?;
 for page in 0..doc.page_count() {
     let text = doc.extract_text(page, true)?; // true = layout
 }
@@ -110,11 +119,11 @@ for page in 0..doc.page_count() {
 ### JavaScript / TypeScript (WebAssembly)
 
 ```bash
-npm i pdftotext-rs
+npm i kerani
 ```
 
 ```js
-import init, { extract_pdf } from 'pdftotext-rs';
+import init, { extract_pdf } from 'kerani';
 await init(); // loads the .wasm once; a no-op in Node
 const { pageCount, pages } = extract_pdf(new Uint8Array(buf), false); // false = reading order, true = layout
 // pages: [{ pageNumber, text, charCount, sectionHeaders }]
@@ -122,7 +131,7 @@ const { pageCount, pages } = extract_pdf(new Uint8Array(buf), false); // false =
 
 The same import works in Node, Bun, Deno, browsers and bundlers. In a
 Cloudflare Worker, pass the module in: `import wasm from
-'pdftotext-rs/pdftotext_bg.wasm'; await init({ module_or_path: wasm });`.
+'kerani/kerani_bg.wasm'; await init({ module_or_path: wasm });`.
 No native dependencies and no network calls. To build it yourself:
 `wasm-pack build --target web --release`, or `scripts/build-npm.sh` for the
 npm package.
@@ -138,10 +147,99 @@ of vision APIs (a 600-dpi Letter page comes out 2582 x 3321, about 230 KB).
 `width`/`height` are the stored image's; read the PNG header for its own size.
 Flate images are reported with metadata only.
 
+`page_geometry(bytes, pages)` returns a JSON string with the page geometry of
+the requested pages (1-based; empty = all): see [Page geometry](#page-geometry).
+
 Errors are thrown as strings starting with `not_pdf:`, `read:`,
 `unsupported:`, `encrypted:` or `limit:`. A panic traps the instance; create a
 new one after a `RuntimeError`. The release module is about 0.5 MB gzipped
 (0.25 MB of it is the CJK tables).
+
+## Page geometry
+
+Engineering drawings are read by position and shape, not in reading order: a
+dimension belongs to the feature it points at, and a GD&T symbol is often
+drawn as lines and arcs rather than set as text. `pdftotext -geometry
+drawing.pdf -` (Rust: `kerani::geometry`, wasm: `page_geometry`) prints, per
+page:
+
+```json
+{"page":1,"box":[0,0,1191.12,841.92],"rotate":0,
+ "texts":[{"text":"2X Ø2.20 +0.05/-0","x":544.242,"y":600.7,"endX":629.119,"endY":600.7,
+           "size":9.068,"bbox":[544.242,598.886,629.119,607.954],
+           "invisible":false,"color":"#000000","bold":false,"italic":false}],
+ "paths":[{"d":"M181.4 658 L187.1 658 C187.2 658 …","stroke":true,"fill":false,"evenOdd":false,
+           "width":0.709,"strokeColor":"#000000","fillColor":"#000000","fillPattern":false,
+           "dashed":true,"dash":[2.126,1.063],"bbox":[181.4,656.9,187.4,658]}],
+ "images":[{"bbox":[36,36,560,806],"z":12}],
+ "pathsTruncated":false}
+```
+
+- Coordinates are page space in points, y up, after every transform (page
+  matrix, Form XObjects). `box` is the CropBox (else MediaBox); `rotate` is
+  `/Rotate` as declared, not applied.
+- **Texts** are spans: pieces of one string or word drawn separately are
+  joined, and a span continues across one space on the same baseline, so a
+  callout such as `12.00 ±0.05` is one span. `bbox` is approximate (baseline
+  -0.2 em to +0.8 em). `invisible` marks text that is positioned but not
+  painted (render mode 3, as in the OCR layer over a scan); `bold` and `italic`
+  come from the font's name and descriptor.
+- **Paths** are every stroked or filled path, as SVG path data, with line width
+  in page units (from `w` or an ExtGState `/LW`), colours as sRGB (CMYK and
+  gray converted naively), the dash pattern in page units (`dash`, empty when
+  solid) and whether the fill is a pattern (`fillPattern`, e.g. section
+  hatching). Clipping is not applied.
+- **Images** are the image XObjects drawn, with where they land and `z`, the
+  number of paths painted before them. `page_images` gives their data.
+- Bounded like the text layer: at most 65,536 segments per path, 200,000
+  paths and 2,000,000 segments per page; past that `pathsTruncated` is true.
+
+## Pages as SVG
+
+`pdftotext -svg -f 2 drawing.pdf page2.svg` (Rust: `kerani::svg` or
+`Document::page_svg`, wasm: `page_svg(bytes, page, imageBudget)`) draws one
+page as SVG from its geometry and images, so a drawing or a scan can be shown
+in a browser, and marked up in page coordinates, with no rasteriser:
+
+- Paths with their width, colour and dash; pattern fills drawn as hatching.
+- Text as SVG text at the PDF's position, size and angle, stretched to the
+  width the PDF gives it (`textLength`), bold and italic from the font.
+  Invisible text is left out.
+- Images embedded as `data:` URIs: JPEG as stored; Flate or uncompressed
+  images (8-bit gray, RGB or CMYK, 1-bit gray), CCITT fax and JBIG2 as PNG;
+  soft masks (`/SMask`) as SVG masks. Images and paths keep the page's paint
+  order; text is drawn over both.
+- `/Rotate` is applied: the SVG is the page as displayed. One SVG unit is one
+  point.
+
+It is not a renderer: glyphs come from a generic sans-serif font rather than
+the embedded font (a symbol set in a GD&T or other symbol font does not look
+right), clipping, shadings, blend modes and transparency other than soft masks
+are not applied, and JPEG 2000 images are left out (only Safari shows them).
+
+## Pages as pixels
+
+Built with the `raster` feature (`cargo build --features raster`; the default
+build and the text-only WebAssembly leave it out), `pdftotext -png -r 300
+-crop x,y,w,h drawing.pdf out.png` (Rust: `kerani::png` or
+`Document::page_png`, wasm: `page_png(bytes, page, dpi, crop)`) draws a page,
+or a part of it given in points from the top-left of the page as displayed,
+as an RGB PNG:
+
+- Paths filled and stroked with [tiny-skia](https://github.com/linebender/tiny-skia),
+  with their dash pattern, in the page's paint order with the images and text.
+- Text from the glyph outlines of its embedded TrueType, CFF or OpenType font
+  (read with [ttf-parser](https://github.com/harfbuzz/ttf-parser)); Type 3
+  glyphs from their own procedures. A simple font the PDF does not embed is
+  drawn with a bundled fallback (a subset of Liberation Sans, metric-compatible
+  with Arial and Helvetica; bold and italic from the font name).
+- JPEG (decoded with [zune-jpeg](https://github.com/etemesi254/zune-image)), Flate,
+  uncompressed, fax and JBIG2 images, with their soft masks.
+
+Not yet: clipping, shadings (pattern fills are light gray), blend modes, JPEG
+2000 images, and text in embedded Type 1 fonts or in composite fonts
+the PDF does not embed. Output is capped at 40 million pixels (12 million in
+WebAssembly).
 
 ## What it handles
 
@@ -195,7 +293,7 @@ denial of service. All bounds live in the crate:
 | Repeated font parsing | each font resolved once per document, including fonts written inline in a form |
 | Fills checked for hidden text | ≤ 2 000 per page |
 | Page tree and resource cycles | bounded walks with visited sets |
-| Image listing (`page_images`) | ≤ 64 images per page, form depth ≤ 8, ≤ 512 form invocations and 64 MiB of form content per page, ≤ 4 000 000 operators per page; encoded bytes returned within a caller-set budget; CCITT / JBIG2 decoded up to 120 Mpixels (JBIG2 headers checked first: regions ≤ 2 × that in total, ≤ 2^18 symbols, ≤ 2^22 placed glyphs, ≤ 2^22 halftone cells) |
+| Image listing (`page_images`) | ≤ 64 images per page, form depth ≤ 8, ≤ 512 form invocations and 64 MiB of form content per page, ≤ 4 000 000 operators per page; encoded bytes returned within a caller-set budget; CCITT / JBIG2 (and, for SVG, Flate images) decoded up to 120 Mpixels (JBIG2 headers checked first: regions ≤ 2 × that in total, ≤ 2^18 symbols, ≤ 2^22 placed glyphs, ≤ 2^22 halftone cells) |
 | WebAssembly memory | the module's linear memory is capped at 80 MiB; an allocation past it fails inside the module (reported by `alloc_failed()`), so a host can recover instead of being killed |
 | Encryption | owner-password-only files open; anything needing a password → `encrypted:` (never ciphertext as text) |
 

@@ -81,6 +81,79 @@ fn run(bytes: &[u8], layout: bool) -> crate::Result<JsValue> {
     serde_wasm_bindgen::to_value(&result).map_err(|e| Error::Unsupported(format!("serialize: {e}")))
 }
 
+/// Page geometry as a JSON string: an array with one object per requested page
+/// (1-based numbers; an empty list = every page). Each object holds the page
+/// box, `/Rotate`, text spans and painted paths in page space (see
+/// `crate::geometry::Geometry::to_json`). Errors as for `extract_pdf`.
+#[wasm_bindgen]
+pub fn page_geometry(bytes: &[u8], pages: &[u32]) -> Result<String, JsValue> {
+    init_panic_hook();
+    run_geometry(bytes, pages).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+fn run_geometry(bytes: &[u8], pages: &[u32]) -> crate::Result<String> {
+    if !crate::looks_like_pdf(bytes) {
+        return Err(Error::NotPdf);
+    }
+    let doc = Document::parse(bytes)?;
+    let total = doc.page_count();
+    if total == 0 {
+        return Err(Error::Unsupported("no pages found in page tree".into()));
+    }
+    let wanted: Vec<usize> = if pages.is_empty() {
+        (0..total).collect()
+    } else {
+        pages
+            .iter()
+            .map(|&p| (p as usize).saturating_sub(1))
+            .collect()
+    };
+    let mut out = String::from("[");
+    for (i, idx) in wanted.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&doc.page_geometry(idx)?.to_json());
+    }
+    out.push(']');
+    Ok(out)
+}
+
+/// Page `page` (1-based) as an SVG string (see `crate::svg`). Images are
+/// embedded up to `image_budget` bytes (0 = none; then the document is parsed
+/// without image data, which takes less memory). The module's memory ceiling
+/// applies: keep the budget well under it (the SVG holds the images as base64,
+/// and the document's other images stay loaded while it is drawn). Errors as
+/// for `extract_pdf`.
+#[wasm_bindgen]
+pub fn page_svg(bytes: &[u8], page: u32, image_budget: u32) -> Result<String, JsValue> {
+    init_panic_hook();
+    let opts = crate::SvgOptions {
+        images: image_budget > 0,
+        image_budget: image_budget as usize,
+        ..crate::SvgOptions::default()
+    };
+    crate::svg(bytes, page, &opts).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Page `page` (1-based), or part of it, as an RGB PNG at `dpi` (see
+/// `crate::raster`). `crop` is `[x, y, width, height]` in points from the
+/// top-left of the page as displayed, or empty for the whole page. Builds
+/// with the `raster` feature only. Errors as for `extract_pdf`; a size over
+/// the pixel limit is a `limit:` error.
+#[cfg(feature = "raster")]
+#[wasm_bindgen]
+pub fn page_png(bytes: &[u8], page: u32, dpi: f32, crop: &[f32]) -> Result<Vec<u8>, JsValue> {
+    init_panic_hook();
+    let opts = crate::RasterOptions {
+        dpi,
+        crop: <[f32; 4]>::try_from(crop).ok(),
+        // 4 bytes a pixel while drawing, inside the module's 80 MiB.
+        max_pixels: 12_000_000,
+    };
+    crate::png(bytes, page, &opts).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
 // ── Memory ceiling ─────────────────────────────────────────────────────────
 //
 // The module is linked with a hard `--max-memory` (see build.rs). When an

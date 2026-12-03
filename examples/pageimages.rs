@@ -8,7 +8,7 @@ fn main() {
     let path = args.next().expect("usage: pageimages <file.pdf> [outdir]");
     let out = args.next();
     let bytes = std::fs::read(&path).expect("read");
-    let doc = pdftotext::Document::parse_keeping_images(&bytes).expect("parse");
+    let doc = kerani::Document::parse_keeping_images(&bytes).expect("parse");
     let mut budget = usize::MAX;
     for idx in 0..doc.page_count() {
         let p = doc.page_images(idx, &mut budget).expect("page");
